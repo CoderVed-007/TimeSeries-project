@@ -1,2 +1,1 @@
-# TimeSeries-project
-Manufacturing &amp; Industrial Machinery Predictive Maintenance
+My work : EDA & Noise Reduction
