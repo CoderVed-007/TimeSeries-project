@@ -114,7 +114,7 @@ three denoising techniques were evaluated:
 
 After comparative analysis, Savitzky-Golay filtering was selected as the
 final denoising technique due to its ability to reduce noise while
-preserving important degradation patterns and sensor trends.
+preserving important degradation patterns and sensor trend.
 
 Output:
 - sensor_denoised.parquet
