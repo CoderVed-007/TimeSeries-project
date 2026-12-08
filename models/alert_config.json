@@ -1,0 +1,15 @@
+{
+    "model": "XGBoost",
+    "optimal_threshold": 0.89,
+    "max_fpr_constraint": 0.03,
+    "test_metrics_at_threshold": {
+        "precision": 0.795,
+        "recall": 0.7039,
+        "f1_score": 0.7467,
+        "false_positive_rate": 0.0088,
+        "true_positives": 8115,
+        "false_positives": 2092,
+        "false_negatives": 3413,
+        "true_negatives": 235956
+    }
+}
