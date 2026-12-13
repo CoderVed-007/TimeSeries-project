@@ -163,6 +163,8 @@ Output:
 ```text
 feature_engineered.parquet
 ```
+---
+### 5. Machine Learning Modeling
 
 Features:
 
@@ -224,9 +226,9 @@ TimeSeries-project/
 
 ✅ Feature Engineering Completed
 
-🔄 Machine Learning Modeling In Progress
+✅ Machine Learning Modeling 
 
-🔄 Deep Learning Modeling Pending
+🔄 Deep Learning Modeling In Progress
 
 🔄 Failure Prediction Dashboard Pending
 
