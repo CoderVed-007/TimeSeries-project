@@ -170,7 +170,7 @@ feature_engineered.parquet
 Features:
 
 - Rolling statistics
-- Lag features
+- Log features
 - Trend features
 - Machine metadata
 - Error frequency
@@ -229,9 +229,9 @@ TimeSeries-project/
 
 ✅ Machine Learning Modeling 
 
-🔄 Deep Learning Modeling In Progress
+✅ Deep Learning Modeling 
 
-🔄 Failure Prediction Dashboard Pending
+🔄 Failure Prediction Dashboard In Progress
 
 ---
 
