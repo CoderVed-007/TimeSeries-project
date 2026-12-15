@@ -164,7 +164,17 @@ Output:
 feature_engineered.parquet
 ```
 ---
-### 5. Machine Learning Modeling
+### 5. ML & DL Modeling
+
+- Developed predictive maintenance models to forecast machine failures within a 24-hour horizon using engineered sensor and maintenance features.
+- Implemented and evaluated **XGBoost** and **24-step PyTorch LSTM** models using a machine-level train/validation/test split to prevent data leakage.
+- The **LSTM model achieved the best performance** with a PR-AUC of **0.881**, ROC-AUC of **0.993**, and F1-score of **0.767**, outperforming the XGBoost baseline.
+- Applied **threshold calibration** to XGBoost, reducing the False Positive Rate from **3.25% to 0.88%** while maintaining **79.5% precision**.
+- Built a real-time streaming inference pipeline that generates **NORMAL** and **MAINTENANCE_ALERT** predictions for incoming telemetry data.
+
+Output:
+<img width="1600" height="384" alt="image" src="https://github.com/user-attachments/assets/32720516-8c55-4242-af76-65f5f76d6529" />
+
 ---
 
 Features:
