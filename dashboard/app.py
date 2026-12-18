@@ -188,6 +188,108 @@ def parse_prediction_response(resp: dict[str, Any], threshold: float) -> dict[st
         "alert": alert,
     }
 
+def build_alert_message(
+    machine_id: str,
+    model_type: str,
+    xgb_prob: float | None,
+    lstm_prob: float | None,
+    buffer_len: int | None,
+    lstm_ready: bool | None,
+    alert: bool,
+    threshold: float = DEFAULT_THRESHOLD,
+    seq_len: int = LSTM_SEQ_LEN,
+    api_alert_message: str | None = None,
+) -> tuple[str, str]:
+    """Build (severity, message) using probabilities, threshold (0.89), and 24-step buffer state."""
+    xgb_prob = float(xgb_prob) if xgb_prob is not None else None
+    lstm_prob = float(lstm_prob) if lstm_prob is not None else None
+
+    xgb_hit = xgb_prob is not None and xgb_prob >= threshold
+    lstm_hit = lstm_prob is not None and lstm_prob >= threshold
+    lstm_enabled = model_type in ("both", "lstm")
+    lstm_warming = lstm_enabled and (
+        lstm_prob is None
+        or lstm_ready is False
+        or (buffer_len is not None and buffer_len < seq_len)
+    )
+    buf_text = f"{buffer_len}/{seq_len}" if buffer_len is not None else f"?/{seq_len}"
+
+    if xgb_hit and lstm_hit:
+        severity = "critical"
+    elif xgb_hit or lstm_hit:
+        severity = "warning"
+    elif lstm_warming:
+        severity = "info"
+    else:
+        severity = "normal"
+
+    if api_alert_message:
+        return severity, api_alert_message
+
+    if xgb_hit and lstm_hit:
+        return (
+            "critical",
+            f"CRITICAL ALERT for {machine_id}: Both XGBoost ({xgb_prob:.2%}) and LSTM ({lstm_prob:.2%}) "
+            f"exceeded the {threshold:.2f} failure threshold. Immediate inspection recommended.",
+        )
+
+    if xgb_hit:
+        if not lstm_enabled:
+            return (
+                "warning",
+                f"WARNING for {machine_id}: XGBoost exceeded the {threshold:.2f} threshold ({xgb_prob:.2%}). "
+                f"LSTM was not run.",
+            )
+        if lstm_warming:
+            return (
+                "warning",
+                f"WARNING for {machine_id}: XGBoost exceeded the {threshold:.2f} threshold ({xgb_prob:.2%}). "
+                f"LSTM buffer is still warming up ({buf_text} steps).",
+            )
+        return (
+            "warning",
+            f"WARNING for {machine_id}: XGBoost exceeded the {threshold:.2f} threshold ({xgb_prob:.2%}), "
+            f"while LSTM is below threshold ({lstm_prob:.2%}).",
+        )
+
+    if lstm_hit:
+        if xgb_prob is not None:
+            return (
+                "warning",
+                f"WARNING for {machine_id}: LSTM exceeded the {threshold:.2f} threshold ({lstm_prob:.2%}), "
+                f"while XGBoost is below threshold ({xgb_prob:.2%}).",
+            )
+        return (
+            "warning",
+            f"WARNING for {machine_id}: LSTM exceeded the {threshold:.2f} threshold ({lstm_prob:.2%}). "
+            f"XGBoost was not run.",
+        )
+
+    if lstm_warming:
+        xgb_note = f"XGBoost is below threshold ({xgb_prob:.2%}). " if xgb_prob is not None else ""
+        return (
+            "info",
+            f"NORMAL (Warming Up) for {machine_id}: {xgb_note}"
+            f"LSTM buffer at {buf_text} steps (requires {seq_len} steps).",
+        )
+
+    if model_type == "xgboost" and xgb_prob is not None:
+        return (
+            "normal",
+            f"NORMAL for {machine_id}: XGBoost ({xgb_prob:.2%}) is below the {threshold:.2f} threshold.",
+        )
+
+    if model_type == "lstm" and lstm_prob is not None:
+        return (
+            "normal",
+            f"NORMAL for {machine_id}: LSTM ({lstm_prob:.2%}) is below the {threshold:.2f} threshold.",
+        )
+
+    return (
+        "normal",
+        f"NORMAL for {machine_id}: Both XGBoost ({xgb_prob:.2%}) and LSTM ({lstm_prob:.2%}) "
+        f"are below the {threshold:.2f} threshold.",
+    )
 
 def record_prediction(
     machine_id: str,
@@ -258,7 +360,7 @@ with st.sidebar:
 
 
 # ---------------------------------------------------------------------------
-# Main Header & Latest Metrics
+# Main Header, Latest Metrics & Direct Alert Message Section
 # ---------------------------------------------------------------------------
 st.title("Dual-Model Predictive Maintenance Dashboard")
 st.caption(
@@ -287,6 +389,38 @@ if machine_history:
             st.error(f"ALERT (>= {threshold:.2f})")
         else:
             st.success(f"NORMAL (< {threshold:.2f})")
+
+    st.subheader("Alert Message")
+    effective_buf_len = (
+        latest["buffer_len"]
+        if latest["buffer_len"] is not None
+        else min(len(machine_history), LSTM_SEQ_LEN)
+    )
+    severity, alert_msg = build_alert_message(
+        machine_id=machine_id,
+        model_type=latest.get("model_type", model_type),
+        xgb_prob=latest.get("xgb_prob"),
+        lstm_prob=latest.get("lstm_prob"),
+        buffer_len=effective_buf_len,
+        lstm_ready=latest.get("lstm_ready"),
+        alert=bool(latest.get("alert")),
+        threshold=threshold,
+        seq_len=LSTM_SEQ_LEN,
+        api_alert_message=latest.get("raw", {}).get("alert_message"),
+    )
+    if severity == "critical":
+        st.error(f"🚨 {alert_msg}")
+    elif severity == "warning":
+        st.warning(f"⚠️ {alert_msg}")
+    elif severity == "info":
+        st.info(f"⏳ {alert_msg}")
+    else:
+        st.success(f"✅ {alert_msg}")
+else:
+    st.subheader("Alert Message")
+    st.info(
+        f"Awaiting telemetry for `{machine_id}`. Submit a prediction or run the 24-step simulator below."
+    )
 
 
 # ---------------------------------------------------------------------------

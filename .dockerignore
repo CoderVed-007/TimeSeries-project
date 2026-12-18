@@ -1,0 +1,43 @@
+# Git
+.git
+.gitignore
+.github
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+.conda/
+
+# Environment & secrets
+.env
+.env.*
+
+# Large datasets, notebooks & experiment artifacts
+data/
+datasets/
+*.csv
+*.parquet
+*.zip
+*.tar.gz
+notebooks/
+*.ipynb
+logs/
+*.log
+mlruns/
+wandb/
+
+# Docker & IDE files
+Dockerfile*
+docker-compose*.yml
+.dockerignore
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
