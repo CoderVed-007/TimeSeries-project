@@ -1,25 +1,69 @@
+from collections import deque
+from contextlib import asynccontextmanager
 import json
+import logging
+import math
 import os
+import threading
+import time
 from typing import Any, Literal
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, field_validator
 
 from modeling.predict import DualMaintenanceMonitor
+
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+logger = logging.getLogger("predictive_maintenance")
 
 ALERT_CONFIG_PATH = os.getenv("ALERT_CONFIG_PATH", "models/alert_config.json")
 DEFAULT_THRESHOLD = 0.89
 DEFAULT_SEQ_LEN = 24
+IS_PROD = os.getenv("ENV", "development").lower() == "production"
+RATE_LIMIT_MAX_REQ = int(os.getenv("RATE_LIMIT_MAX_REQ", "150"))
+RATE_LIMIT_WINDOW_SEC = int(os.getenv("RATE_LIMIT_WINDOW_SEC", "60"))
 
-app = FastAPI(title="Predictive Maintenance Inference API", version="1.0.0")
 monitor: DualMaintenanceMonitor | None = None
+cached_threshold: float = DEFAULT_THRESHOLD
+_rate_limit_lock = threading.Lock()
+_rate_limit_hits: dict[str, deque[float]] = {}
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    global monitor, cached_threshold
+    monitor = DualMaintenanceMonitor()
+    cached_threshold = _load_threshold()
+    logger.info("Models loaded successfully (threshold=%.2f)", cached_threshold)
+    yield
+
+
+app = FastAPI(
+    title="Predictive Maintenance Inference API",
+    version="1.0.0",
+    docs_url=None if IS_PROD else "/docs",
+    redoc_url=None if IS_PROD else "/redoc",
+    openapi_url=None if IS_PROD else "/openapi.json",
+    lifespan=lifespan,
+)
 
 
 class TelemetryRequest(BaseModel):
-    machine_id: str = Field(..., min_length=1)
-    timestamp: str = Field(default="N/A")
+    machine_id: str = Field(..., pattern=r"^[A-Za-z0-9_-]{1,32}$")
+    timestamp: str = Field(default="N/A", max_length=64)
     model_type: Literal["xgboost", "lstm", "both"] = Field(default="both")
-    features: dict[str, Any] = Field(..., description="Telemetry and engineered feature values")
+    features: dict[str, float] = Field(..., description="Telemetry and engineered feature values")
 
+    @field_validator("features")
+    @classmethod
+    def validate_features(cls, v: dict[str, float]) -> dict[str, float]:
+        if not v or len(v) > 64:
+            raise ValueError("features must contain between 1 and 64 numeric entries")
+        for k, val in v.items():
+            if len(k) > 100 or not math.isfinite(val):
+                raise ValueError(f"invalid feature key or non-finite value for '{k[:32]}'")
+        return v
 
 def _load_threshold() -> float:
     if monitor is not None and hasattr(monitor, "threshold"):
@@ -31,7 +75,7 @@ def _load_threshold() -> float:
         try:
             with open(ALERT_CONFIG_PATH, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
-            for key in ("threshold", "alert_threshold", "xgb_threshold"):
+            for key in ("optimal_threshold", "threshold", "alert_threshold", "xgb_threshold"):
                 if key in cfg:
                     return float(cfg[key])
         except Exception:
@@ -45,6 +89,7 @@ def _build_alert_message(
     result: dict[str, Any],
     threshold: float,
     seq_len: int = DEFAULT_SEQ_LEN,
+    horizon: str = "next 24 hours",
 ) -> str:
     xgb_raw = result.get("xgboost")
     lstm_raw = result.get("lstm")
@@ -73,9 +118,10 @@ def _build_alert_message(
                 buffer_len = int(result[k])
                 break
 
-    # Strictly compare probabilities against the threshold (0.89)
     xgb_hit = xgb_prob is not None and xgb_prob >= threshold
     lstm_hit = lstm_prob is not None and lstm_prob >= threshold
+    probs = [p for p in (xgb_prob, lstm_prob) if p is not None]
+    risk_prob = max(probs) if probs else None
 
     lstm_enabled = model_type in ("both", "lstm")
     lstm_warming = lstm_enabled and (
@@ -85,83 +131,93 @@ def _build_alert_message(
     )
     buf_text = f"{buffer_len}/{seq_len}" if buffer_len is not None else f"?/{seq_len}"
 
-    if xgb_hit and lstm_hit:
+    if xgb_hit and lstm_hit and risk_prob is not None:
         return (
-            f"CRITICAL ALERT for {machine_id}: Both XGBoost ({xgb_prob:.2%}) and LSTM ({lstm_prob:.2%}) "
-            f"exceeded the {threshold:.2f} failure threshold. Immediate inspection recommended."
+            f"Critical Warning: {risk_prob:.0%} probability of failure in {horizon} "
+            f"for {machine_id}. Immediate maintenance recommended before breakdown."
         )
 
-    if xgb_hit:
-        if not lstm_enabled:
-            return (
-                f"WARNING for {machine_id}: XGBoost exceeded the {threshold:.2f} threshold ({xgb_prob:.2%}). "
-                f"LSTM was not run."
-            )
+    if (xgb_hit or lstm_hit) and risk_prob is not None:
         if lstm_warming:
             return (
-                f"WARNING for {machine_id}: XGBoost exceeded the {threshold:.2f} threshold ({xgb_prob:.2%}). "
-                f"LSTM buffer is still warming up ({buf_text} steps)."
+                f"Warning: {risk_prob:.0%} probability of failure in {horizon} "
+                f"for {machine_id}. Schedule maintenance before breakdown "
+                f"(LSTM warming up: {buf_text} steps)."
             )
         return (
-            f"WARNING for {machine_id}: XGBoost exceeded the {threshold:.2f} threshold ({xgb_prob:.2%}), "
-            f"while LSTM is below threshold ({lstm_prob:.2%})."
-        )
-
-    if lstm_hit:
-        if xgb_prob is not None:
-            return (
-                f"WARNING for {machine_id}: LSTM exceeded the {threshold:.2f} threshold ({lstm_prob:.2%}), "
-                f"while XGBoost is below threshold ({xgb_prob:.2%})."
-            )
-        return (
-            f"WARNING for {machine_id}: LSTM exceeded the {threshold:.2f} threshold ({lstm_prob:.2%}). "
-            f"XGBoost was not run."
+            f"Warning: {risk_prob:.0%} probability of failure in {horizon} "
+            f"for {machine_id}. Schedule maintenance before breakdown."
         )
 
     if lstm_warming:
-        xgb_note = f"XGBoost is below threshold ({xgb_prob:.2%}). " if xgb_prob is not None else ""
+        if risk_prob is not None:
+            return (
+                f"Normal: {risk_prob:.0%} probability of failure in {horizon} "
+                f"for {machine_id}. LSTM warming up ({buf_text} steps)."
+            )
         return (
-            f"NORMAL (Warming Up) for {machine_id}: {xgb_note}"
-            f"LSTM buffer at {buf_text} steps (requires {seq_len} steps)."
+            f"Warming Up for {machine_id}: Collecting sensor history ({buf_text} steps) "
+            f"to estimate failure risk in {horizon}."
         )
 
-    if model_type == "xgboost" and xgb_prob is not None:
-        return f"NORMAL for {machine_id}: XGBoost ({xgb_prob:.2%}) is below the {threshold:.2f} threshold."
+    if risk_prob is not None:
+        return (
+            f"Normal: {risk_prob:.0%} probability of failure in {horizon} "
+            f"for {machine_id}. Machine operating safely."
+        )
 
-    if model_type == "lstm" and lstm_prob is not None:
-        return f"NORMAL for {machine_id}: LSTM ({lstm_prob:.2%}) is below the {threshold:.2f} threshold."
+    return f"Normal for {machine_id}: No failure risk detected for {horizon}."
 
-    return (
-        f"NORMAL for {machine_id}: Both XGBoost ({xgb_prob:.2%}) and LSTM ({lstm_prob:.2%}) "
-        f"are below the {threshold:.2f} threshold."
-    )
+def _check_rate_limit(request: Request) -> None:
+    now = time.monotonic()
+    client_ip = request.client.host if request.client else "unknown"
+    with _rate_limit_lock:
+        if len(_rate_limit_hits) > 1000:
+            stale_ips = [
+                ip
+                for ip, ts in _rate_limit_hits.items()
+                if not ts or now - ts[-1] > RATE_LIMIT_WINDOW_SEC
+            ]
+            for ip in stale_ips:
+                del _rate_limit_hits[ip]
 
-@app.on_event("startup")
-def load_models() -> None:
-    global monitor
-    monitor = DualMaintenanceMonitor()
+        timestamps = _rate_limit_hits.setdefault(client_ip, deque())
+        while timestamps and now - timestamps[0] > RATE_LIMIT_WINDOW_SEC:
+            timestamps.popleft()
+        if len(timestamps) >= RATE_LIMIT_MAX_REQ:
+            logger.warning("Rate limit exceeded for ip=%s", client_ip)
+            raise HTTPException(status_code=429, detail="Too many requests. Please slow down.")
+        timestamps.append(now)
 
 
 @app.get("/health")
-def health_check() -> dict[str, str]:
-    return {"status": "ok", "models_loaded": str(monitor is not None).lower()}
-
+def health_check() -> JSONResponse:
+    if monitor is None:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unavailable", "models_loaded": "false"},
+        )
+    return JSONResponse(
+        status_code=200,
+        content={"status": "ok", "models_loaded": "true"},
+    )
 
 @app.post("/predict")
-def predict_failure(payload: TelemetryRequest) -> dict[str, Any]:
+def predict_failure(payload: TelemetryRequest, request: Request) -> dict[str, Any]:
+    _check_rate_limit(request)
+
     if monitor is None:
         raise HTTPException(status_code=503, detail="Models are not initialized")
 
     row_dict = {
+        **payload.features,
         "machine_id": payload.machine_id,
         "timestamp": payload.timestamp,
-        **payload.features,
     }
 
     try:
         result = monitor.predict(row_dict=row_dict, model_type=payload.model_type)
         if isinstance(result, dict):
-            threshold = _load_threshold()
             seq_len = int(getattr(monitor, "seq_len", DEFAULT_SEQ_LEN))
             result.setdefault(
                 "alert_message",
@@ -169,12 +225,14 @@ def predict_failure(payload: TelemetryRequest) -> dict[str, Any]:
                     machine_id=payload.machine_id,
                     model_type=payload.model_type,
                     result=result,
-                    threshold=threshold,
+                    threshold=cached_threshold,
                     seq_len=seq_len,
                 ),
             )
         return result
     except KeyError as exc:
-        raise HTTPException(status_code=422, detail=f"Missing required feature column: {exc}") from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Inference error: {exc}") from exc
+        logger.warning("Missing required feature column for machine_id=%s: %s", payload.machine_id, exc)
+        raise HTTPException(status_code=422, detail="Missing required feature column") from exc
+    except Exception:
+        logger.exception("Inference failed for machine_id=%s", payload.machine_id)
+        raise HTTPException(status_code=500, detail="Internal inference error")

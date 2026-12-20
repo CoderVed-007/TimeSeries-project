@@ -1,6 +1,7 @@
 import time
 import json
-from collections import defaultdict, deque
+import threading
+from collections import OrderedDict, deque
 import joblib
 import numpy as np
 import pandas as pd
@@ -60,41 +61,56 @@ class DualMaintenanceMonitor:
         lstm_threshold=0.5,
         seq_len=SEQ_LEN,
         hidden_dim=48,
+        max_machines=200,
     ):
         self.xgb_monitor = StreamingMaintenanceMonitor(
             model_path=xgb_model_path,
             prep_path=prep_path,
             config_path=config_path,
         )
+        self.threshold = self.xgb_monitor.threshold
         self.seq_len = seq_len
         self.lstm_threshold = lstm_threshold
+        self.max_machines = max_machines
         self.device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
 
         input_dim = len(self.xgb_monitor.feature_cols)
         self.lstm_model = MaintenanceLSTM(input_dim=input_dim, hidden_dim=hidden_dim).to(self.device)
-        state_dict = torch.load(lstm_model_path, map_location=self.device)
+        state_dict = torch.load(lstm_model_path, map_location=self.device, weights_only=True)
         self.lstm_model.load_state_dict(state_dict)
         self.lstm_model.eval()
 
-        # Maintain per-machine scaled feature history for 24-step LSTM windows
-        self.machine_buffers: dict[str, deque] = defaultdict(lambda: deque(maxlen=self.seq_len))
-
+        self._buffer_lock = threading.Lock()
+        self.machine_buffers: OrderedDict[str, deque] = OrderedDict()
+        
+        
     def _predict_lstm(self, machine_id: str, timestamp: str, scaled_row: np.ndarray) -> dict:
-        buf = self.machine_buffers[machine_id]
-        buf.append(scaled_row[0])
+        with self._buffer_lock:
+            buf = self.machine_buffers.get(machine_id)
+            if buf is None:
+                while len(self.machine_buffers) >= self.max_machines and self.machine_buffers:
+                    self.machine_buffers.popitem(last=False)
+                buf = deque(maxlen=self.seq_len)
+                self.machine_buffers[machine_id] = buf
+            else:
+                self.machine_buffers.move_to_end(machine_id)
 
-        if len(buf) < self.seq_len:
-            return {
-                "timestamp": timestamp,
-                "machine_id": machine_id,
-                "failure_probability": None,
-                "threshold": self.lstm_threshold,
-                "status": "WARMING_UP",
-                "buffered_steps": len(buf),
-                "required_steps": self.seq_len,
-            }
+            buf.append(scaled_row[0])
+            buf_len = len(buf)
 
-        seq_array = np.expand_dims(np.asarray(buf, dtype=np.float32), axis=0)
+            if buf_len < self.seq_len:
+                return {
+                    "timestamp": timestamp,
+                    "machine_id": machine_id,
+                    "failure_probability": None,
+                    "threshold": self.lstm_threshold,
+                    "status": "WARMING_UP",
+                    "buffered_steps": buf_len,
+                    "required_steps": self.seq_len,
+                }
+
+            seq_array = np.expand_dims(np.asarray(buf, dtype=np.float32), axis=0)
+
         with torch.no_grad():
             tensor_x = torch.from_numpy(seq_array).to(self.device)
             prob = float(torch.sigmoid(self.lstm_model(tensor_x)).squeeze().item())
@@ -106,6 +122,7 @@ class DualMaintenanceMonitor:
             "failure_probability": round(prob, 4),
             "threshold": self.lstm_threshold,
             "status": "MAINTENANCE_ALERT" if is_alert else "NORMAL",
+            "buffered_steps": buf_len,
         }
 
     def predict(self, row_dict: dict, model_type: str = "both") -> dict:

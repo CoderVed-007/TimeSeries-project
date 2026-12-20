@@ -1,5 +1,8 @@
 import json
+import math
 import os
+import re
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -23,6 +26,10 @@ PREPROCESSOR_PATH = os.getenv("PREPROCESSOR_PATH", "models/preprocessor.joblib")
 DEFAULT_THRESHOLD = 0.89
 NUM_FEATURES = 47
 LSTM_SEQ_LEN = 24
+MAX_CSV_BYTES = 5 * 1024 * 1024  # 5 MB
+MAX_CSV_ROWS = 100
+MAX_HISTORY = 500
+MACHINE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 st.set_page_config(
     page_title="Predictive Maintenance Monitor",
@@ -40,7 +47,7 @@ def load_alert_threshold() -> float:
         try:
             with open(ALERT_CONFIG_PATH, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
-            for key in ("threshold", "alert_threshold", "xgb_threshold"):
+            for key in ("optimal_threshold", "threshold", "alert_threshold", "xgb_threshold"):
                 if key in cfg:
                     return float(cfg[key])
         except Exception:
@@ -81,15 +88,18 @@ def load_feature_names() -> list[str]:
             pass
     return [f"feature_{i}" for i in range(NUM_FEATURES)]
 
+@st.cache_resource
+def get_http_session() -> requests.Session:
+    return requests.Session()
+
 
 def check_backend_health(api_url: str) -> tuple[bool, dict[str, Any]]:
     try:
-        resp = requests.get(f"{api_url}/health", timeout=3)
+        resp = get_http_session().get(f"{api_url}/health", timeout=3)
         resp.raise_for_status()
         return True, resp.json()
-    except Exception as exc:
-        return False, {"error": str(exc)}
-
+    except Exception:
+        return False, {"error": "Backend service is currently unreachable."}
 
 def build_payload(
     machine_id: str,
@@ -106,7 +116,7 @@ def build_payload(
 
 
 def call_predict(api_url: str, payload: dict[str, Any]) -> dict[str, Any]:
-    resp = requests.post(f"{api_url}/predict", json=payload, timeout=10)
+    resp = get_http_session().post(f"{api_url}/predict", json=payload, timeout=10)
     resp.raise_for_status()
     return resp.json()
 
@@ -199,13 +209,16 @@ def build_alert_message(
     threshold: float = DEFAULT_THRESHOLD,
     seq_len: int = LSTM_SEQ_LEN,
     api_alert_message: str | None = None,
+    horizon: str = "next 24 hours",
 ) -> tuple[str, str]:
-    """Build (severity, message) using probabilities, threshold (0.89), and 24-step buffer state."""
     xgb_prob = float(xgb_prob) if xgb_prob is not None else None
     lstm_prob = float(lstm_prob) if lstm_prob is not None else None
 
     xgb_hit = xgb_prob is not None and xgb_prob >= threshold
     lstm_hit = lstm_prob is not None and lstm_prob >= threshold
+    probs = [p for p in (xgb_prob, lstm_prob) if p is not None]
+    risk_prob = max(probs) if probs else None
+
     lstm_enabled = model_type in ("both", "lstm")
     lstm_warming = lstm_enabled and (
         lstm_prob is None
@@ -226,70 +239,48 @@ def build_alert_message(
     if api_alert_message:
         return severity, api_alert_message
 
-    if xgb_hit and lstm_hit:
+    if xgb_hit and lstm_hit and risk_prob is not None:
         return (
             "critical",
-            f"CRITICAL ALERT for {machine_id}: Both XGBoost ({xgb_prob:.2%}) and LSTM ({lstm_prob:.2%}) "
-            f"exceeded the {threshold:.2f} failure threshold. Immediate inspection recommended.",
+            f"Critical Warning: {risk_prob:.0%} probability of failure in {horizon} "
+            f"for {machine_id}. Immediate maintenance recommended before breakdown.",
         )
 
-    if xgb_hit:
-        if not lstm_enabled:
-            return (
-                "warning",
-                f"WARNING for {machine_id}: XGBoost exceeded the {threshold:.2f} threshold ({xgb_prob:.2%}). "
-                f"LSTM was not run.",
-            )
+    if (xgb_hit or lstm_hit) and risk_prob is not None:
         if lstm_warming:
             return (
                 "warning",
-                f"WARNING for {machine_id}: XGBoost exceeded the {threshold:.2f} threshold ({xgb_prob:.2%}). "
-                f"LSTM buffer is still warming up ({buf_text} steps).",
+                f"Warning: {risk_prob:.0%} probability of failure in {horizon} "
+                f"for {machine_id}. Schedule maintenance before breakdown "
+                f"(LSTM warming up: {buf_text} steps).",
             )
         return (
             "warning",
-            f"WARNING for {machine_id}: XGBoost exceeded the {threshold:.2f} threshold ({xgb_prob:.2%}), "
-            f"while LSTM is below threshold ({lstm_prob:.2%}).",
-        )
-
-    if lstm_hit:
-        if xgb_prob is not None:
-            return (
-                "warning",
-                f"WARNING for {machine_id}: LSTM exceeded the {threshold:.2f} threshold ({lstm_prob:.2%}), "
-                f"while XGBoost is below threshold ({xgb_prob:.2%}).",
-            )
-        return (
-            "warning",
-            f"WARNING for {machine_id}: LSTM exceeded the {threshold:.2f} threshold ({lstm_prob:.2%}). "
-            f"XGBoost was not run.",
+            f"Warning: {risk_prob:.0%} probability of failure in {horizon} "
+            f"for {machine_id}. Schedule maintenance before breakdown.",
         )
 
     if lstm_warming:
-        xgb_note = f"XGBoost is below threshold ({xgb_prob:.2%}). " if xgb_prob is not None else ""
+        if risk_prob is not None:
+            return (
+                "info",
+                f"Normal: {risk_prob:.0%} probability of failure in {horizon} "
+                f"for {machine_id}. LSTM warming up ({buf_text} steps).",
+            )
         return (
             "info",
-            f"NORMAL (Warming Up) for {machine_id}: {xgb_note}"
-            f"LSTM buffer at {buf_text} steps (requires {seq_len} steps).",
+            f"Warming Up for {machine_id}: Collecting sensor history ({buf_text} steps) "
+            f"to estimate failure risk in {horizon}.",
         )
 
-    if model_type == "xgboost" and xgb_prob is not None:
+    if risk_prob is not None:
         return (
             "normal",
-            f"NORMAL for {machine_id}: XGBoost ({xgb_prob:.2%}) is below the {threshold:.2f} threshold.",
+            f"Normal: {risk_prob:.0%} probability of failure in {horizon} "
+            f"for {machine_id}. Machine operating safely.",
         )
 
-    if model_type == "lstm" and lstm_prob is not None:
-        return (
-            "normal",
-            f"NORMAL for {machine_id}: LSTM ({lstm_prob:.2%}) is below the {threshold:.2f} threshold.",
-        )
-
-    return (
-        "normal",
-        f"NORMAL for {machine_id}: Both XGBoost ({xgb_prob:.2%}) and LSTM ({lstm_prob:.2%}) "
-        f"are below the {threshold:.2f} threshold.",
-    )
+    return "normal", f"Normal for {machine_id}: No failure risk detected for {horizon}."
 
 def record_prediction(
     machine_id: str,
@@ -307,14 +298,15 @@ def record_prediction(
         "raw": raw_resp,
     }
     st.session_state.history.append(entry)
+    if len(st.session_state.history) > MAX_HISTORY:
+        st.session_state.history = st.session_state.history[-MAX_HISTORY:]
     return entry
 
 
-# ---------------------------------------------------------------------------
-# Session State Initialization
-# ---------------------------------------------------------------------------
 if "history" not in st.session_state:
     st.session_state.history = []
+if "default_machine_id" not in st.session_state:
+    st.session_state.default_machine_id = f"machine_{uuid.uuid4().hex[:6]}"
 
 feature_names = load_feature_names()
 threshold = load_alert_threshold()
@@ -325,7 +317,6 @@ threshold = load_alert_threshold()
 # ---------------------------------------------------------------------------
 with st.sidebar:
     st.header("Backend Connection")
-    st.caption(f"API URL: `{API_URL}`")
     healthy, health_info = check_backend_health(API_URL)
     if healthy:
         st.success("API Online")
@@ -333,11 +324,22 @@ with st.sidebar:
             st.json(health_info)
     else:
         st.error("API Unreachable")
-        st.caption(health_info.get("error", "Unknown error"))
+        st.caption(health_info.get("error", "Backend service is currently unreachable."))
 
     st.divider()
     st.header("Inference Parameters")
-    machine_id = st.text_input("Machine ID", value="machine_01")
+    raw_machine_id = st.text_input(
+        "Machine ID",
+        value=st.session_state.default_machine_id,
+        max_chars=32,
+        help="1-32 characters: letters, numbers, underscores, or hyphens.",
+    ).strip()
+    if MACHINE_ID_RE.match(raw_machine_id):
+        machine_id = raw_machine_id
+    else:
+        st.warning("Machine ID must be 1-32 letters, numbers, '_' or '-'. Using session default.")
+        machine_id = st.session_state.default_machine_id
+
     model_type = st.selectbox(
         "Model Type",
         options=["both", "xgboost", "lstm"],
@@ -351,6 +353,7 @@ with st.sidebar:
         timestamp_str = st.text_input(
             "Timestamp (ISO-8601)",
             value=datetime.now(timezone.utc).isoformat(),
+            max_chars=64,
         )
 
     st.metric("Alert Threshold", f"{threshold:.2f}")
@@ -390,7 +393,7 @@ if machine_history:
         else:
             st.success(f"NORMAL (< {threshold:.2f})")
 
-    st.subheader("Alert Message")
+    st.subheader("System Prediction")
     effective_buf_len = (
         latest["buffer_len"]
         if latest["buffer_len"] is not None
@@ -409,15 +412,15 @@ if machine_history:
         api_alert_message=latest.get("raw", {}).get("alert_message"),
     )
     if severity == "critical":
-        st.error(f"🚨 {alert_msg}")
+        st.error(f"🚨 **{alert_msg}**")
     elif severity == "warning":
-        st.warning(f"⚠️ {alert_msg}")
+        st.warning(f"⚠️ **{alert_msg}**")
     elif severity == "info":
-        st.info(f"⏳ {alert_msg}")
+        st.info(f"⏳ **{alert_msg}**")
     else:
-        st.success(f"✅ {alert_msg}")
+        st.success(f"✅ **{alert_msg}**")
 else:
-    st.subheader("Alert Message")
+    st.subheader("System Prediction")
     st.info(
         f"Awaiting telemetry for `{machine_id}`. Submit a prediction or run the 24-step simulator below."
     )
@@ -463,8 +466,14 @@ with tab_single:
                 features_dict = {str(k): float(v) for k, v in parsed_json.items()}
             else:
                 st.warning("JSON must be an object mapping feature names to numeric values.")
-        except Exception as exc:
-            st.warning(f"Invalid JSON: {exc}")
+        except Exception:
+            st.warning("Invalid JSON. Please provide a valid JSON object of numeric values.")
+
+    if features_dict is not None and (
+        len(features_dict) > 64 or any(not math.isfinite(v) for v in features_dict.values())
+    ):
+        st.warning("Provide between 1 and 64 finite numeric feature values (no NaN or Infinity).")
+        features_dict = None
 
     if st.button("Run Prediction", type="primary", disabled=not healthy or features_dict is None):
         payload = build_payload(machine_id, timestamp_str, model_type, features_dict)
@@ -476,9 +485,15 @@ with tab_single:
                 st.json(entry["raw"])
             st.rerun()
         except requests.HTTPError as exc:
-            st.error(f"API error ({exc.response.status_code}): {exc.response.text}")
-        except Exception as exc:
-            st.error(f"Request failed: {exc}")
+            status = exc.response.status_code if exc.response is not None else "unknown"
+            if status == 429:
+                st.error("Too many requests. Please wait a moment and try again.")
+            elif status == 422:
+                st.error("Invalid input values. Please check your feature data and try again.")
+            else:
+                st.error(f"Prediction service returned an error (HTTP {status}).")
+        except Exception:
+            st.error("Could not reach the prediction service. Please try again.")
 
 with tab_sim:
     st.subheader("Simulate Sequential Readings (Fill 24-Step LSTM Buffer)")
@@ -505,9 +520,17 @@ with tab_sim:
             try:
                 raw_resp = call_predict(API_URL, payload)
                 record_prediction(machine_id, ts, model_type, raw_resp, threshold)
-            except Exception as exc:
+            except requests.HTTPError as exc:
                 errors += 1
-                st.error(f"Step {i + 1} failed: {exc}")
+                status = exc.response.status_code if exc.response is not None else "unknown"
+                if status == 429:
+                    st.error(f"Step {i + 1} stopped: rate limit reached. Please wait a minute.")
+                else:
+                    st.error(f"Step {i + 1} failed (HTTP {status}).")
+                break
+            except Exception:
+                errors += 1
+                st.error(f"Step {i + 1} failed due to a connection error.")
                 break
             progress.progress((i + 1) / int(n_steps))
 
@@ -518,57 +541,106 @@ with tab_sim:
 with tab_csv:
     st.subheader("Upload CSV for Sequential Replay")
     st.caption(
-        "CSV should contain the 47 feature columns (and optionally `machine_id` and `timestamp`)."
+        f"CSV should contain the {NUM_FEATURES} feature columns (max 5 MB, up to {MAX_CSV_ROWS} rows replayed)."
     )
     uploaded = st.file_uploader("Choose a CSV file", type=["csv"])
     if uploaded is not None:
-        df_csv = pd.read_csv(uploaded)
-        st.dataframe(df_csv.head(10), use_container_width=True)
-
-        missing = [c for c in feature_names if c not in df_csv.columns]
-        if missing:
-            st.warning(
-                f"Missing {len(missing)} expected feature columns (e.g., {missing[:5]}). "
-                "If your CSV has 47 numeric feature columns in order, you can map them by position."
-            )
-            use_positional = st.checkbox("Map first 47 numeric columns by position", value=False)
+        if uploaded.size > MAX_CSV_BYTES:
+            st.error("File is too large. Maximum allowed CSV size is 5 MB.")
         else:
-            use_positional = False
+            try:
+                df_csv = pd.read_csv(uploaded, nrows=MAX_CSV_ROWS)
+            except Exception:
+                st.error("Could not read CSV file. Please upload a valid UTF-8 CSV.")
+                df_csv = None
 
-        max_rows = st.number_input(
-            "Rows to replay", min_value=1, max_value=len(df_csv), value=min(len(df_csv), 50)
-        )
-
-        if st.button("Replay CSV Rows", type="primary", disabled=not healthy or (bool(missing) and not use_positional)):
-            progress = st.progress(0)
-            numeric_cols = df_csv.select_dtypes(include=[np.number]).columns.tolist()
-
-            for idx in range(int(max_rows)):
-                row = df_csv.iloc[idx]
-                row_mid = str(row["machine_id"]) if "machine_id" in df_csv.columns else machine_id
-                row_ts = (
-                    str(row["timestamp"])
-                    if "timestamp" in df_csv.columns
-                    else datetime.now(timezone.utc).isoformat()
-                )
-                if use_positional:
-                    row_features = {
-                        fname: float(row[col])
-                        for fname, col in zip(feature_names, numeric_cols[: len(feature_names)])
-                    }
+            if df_csv is not None:
+                if df_csv.empty:
+                    st.warning("Uploaded CSV has no data rows.")
                 else:
-                    row_features = {fname: float(row[fname]) for fname in feature_names}
+                    st.dataframe(df_csv.head(10), use_container_width=True)
 
-                payload = build_payload(row_mid, row_ts, model_type, row_features)
-                try:
-                    raw_resp = call_predict(API_URL, payload)
-                    record_prediction(row_mid, row_ts, model_type, raw_resp, threshold)
-                except Exception as exc:
-                    st.error(f"Row {idx} failed: {exc}")
-                    break
-                progress.progress((idx + 1) / int(max_rows))
-            st.rerun()
+                    missing = [c for c in feature_names if c not in df_csv.columns]
+                    numeric_cols = df_csv.select_dtypes(include=[np.number]).columns.tolist()
 
+                    if missing:
+                        st.warning(
+                            f"Missing {len(missing)} expected feature columns (e.g., {missing[:5]}). "
+                            f"If your CSV has {NUM_FEATURES} numeric columns in order, you can map them by position."
+                        )
+                        use_positional = st.checkbox(
+                            f"Map first {NUM_FEATURES} numeric columns by position",
+                            value=False,
+                        )
+                    else:
+                        use_positional = False
+
+                    positional_invalid = use_positional and len(numeric_cols) < len(feature_names)
+                    if positional_invalid:
+                        st.warning(
+                            f"Need at least {len(feature_names)} numeric columns for positional mapping, found {len(numeric_cols)}."
+                        )
+
+                    max_rows = st.number_input(
+                        "Rows to replay",
+                        min_value=1,
+                        max_value=min(len(df_csv), MAX_CSV_ROWS),
+                        value=min(len(df_csv), 50),
+                    )
+
+                    replay_disabled = (
+                        not healthy
+                        or (bool(missing) and not use_positional)
+                        or positional_invalid
+                    )
+
+                    if st.button("Replay CSV Rows", type="primary", disabled=replay_disabled):
+                        progress = st.progress(0)
+                        had_error = False
+
+                        for idx in range(int(max_rows)):
+                            row = df_csv.iloc[idx]
+                            row_mid = (
+                                str(row["machine_id"]).strip()
+                                if "machine_id" in df_csv.columns and pd.notna(row["machine_id"])
+                                else machine_id
+                            )
+                            row_ts = (
+                                str(row["timestamp"]).strip()
+                                if "timestamp" in df_csv.columns and pd.notna(row["timestamp"])
+                                else datetime.now(timezone.utc).isoformat()
+                            )
+                            try:
+                                if use_positional:
+                                    row_features = {
+                                        fname: float(row[col])
+                                        for fname, col in zip(feature_names, numeric_cols[: len(feature_names)])
+                                    }
+                                else:
+                                    row_features = {fname: float(row[fname]) for fname in feature_names}
+                            except (TypeError, ValueError):
+                                st.error(f"Row {idx + 1} contains non-numeric feature values. Replay stopped.")
+                                had_error = True
+                                break
+
+                            if any(not math.isfinite(v) for v in row_features.values()):
+                                st.error(f"Row {idx + 1} contains missing or non-finite values. Replay stopped.")
+                                had_error = True
+                                break
+
+                            payload = build_payload(row_mid, row_ts, model_type, row_features)
+                            try:
+                                raw_resp = call_predict(API_URL, payload)
+                                record_prediction(row_mid, row_ts, model_type, raw_resp, threshold)
+                            except Exception:
+                                st.error(f"Row {idx + 1} failed during prediction. Replay stopped.")
+                                had_error = True
+                                break
+                            progress.progress((idx + 1) / int(max_rows))
+
+                        if not had_error:
+                            st.rerun()
+                            
 
 # ---------------------------------------------------------------------------
 # Prediction History Visualization
