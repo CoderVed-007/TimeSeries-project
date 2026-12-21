@@ -42,9 +42,9 @@ Total: 12 features.
 
 ### 3.4 Error Features
 
-- Total Error Count
-- Error Count over 6 observations
-- Error Count over 24 observations
+- Total Error Indicator Count
+- Error Indicator Count over 6 observations
+- Error Indicator Count over 24 observations
 
 Total: 3 features.
 
@@ -64,24 +64,27 @@ Separate machine model, installation year and machine age metadata were not avai
 
 ## 5. Error and Maintenance Data
 
-Error and maintenance features are generated from the indicators already available in the denoised sensor dataset.
+Error and maintenance features are generated from indicators available in the denoised sensor dataset.
+
+These features represent active indicator counts and do not necessarily represent distinct events.
 
 Separate event-level error and maintenance logs have not been independently integrated.
 
 ## 6. Missing Value Handling
 
 - Preserve unavailable historical observations.
-- Apply a documented warm-up policy for model preparation.
+- Apply a documented warm-up policy during model preparation.
 - Do not replace missing target labels.
 - Fit imputation procedures using training data only.
+- Preserve original timestamps and target labels.
 
 ## 7. Data Leakage Prevention
 
 - Generate historical features using past observations only.
 - Group time-series calculations by machine.
-- Preserve the intended chronological evaluation strategy.
-- Exclude future-related target columns from model input features.
-- Verify the causal behaviour of the denoising filter.
+- Verify chronological evaluation boundaries.
+- Exclude future-related target columns from model inputs.
+- Verify causal behaviour of the denoising filter.
 - Fit scalers and encoders using training data only.
 
 ## 8. Output
