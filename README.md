@@ -176,6 +176,10 @@ Output:
 <img width="1600" height="384" alt="image" src="https://github.com/user-attachments/assets/32720516-8c55-4242-af76-65f5f76d6529" />
 
 ---
+### 6. Failure Prediction Dashboard
+<img width="1280" height="771" alt="image" src="https://github.com/user-attachments/assets/66ad5cb7-2894-42ad-b086-e8a6f3579790" />
+
+---
 
 Features:
 
@@ -241,7 +245,7 @@ TimeSeries-project/
 
 ✅ Deep Learning Modeling 
 
-🔄 Failure Prediction Dashboard In Progress
+✅ Failure Prediction Dashboard
 
 ---
 
