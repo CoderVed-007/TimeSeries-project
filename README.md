@@ -225,6 +225,21 @@ TimeSeries-project/
 │   ├── feature_engineering.ipynb
 │   └── feature_engineered.parquet
 │
+├── modelling/
+│   ├── utils.py
+│   ├── train.py
+│   ├── calibrate.py
+│   └── predict.py
+│
+├── models/
+│   ├── alert_config.json
+│   ├── lstm_maintainance.pt
+│   └── xgb_maintainance.json
+│
+├── reports/
+│   ├── evaluation_report.md
+│   ├── model_comparision.json
+│   └── threshold_calibration.json
 │
 └── README.md
 ```
