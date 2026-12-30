@@ -1,0 +1,16 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+# PyTorch (CPU) — >=2.6.0 patches CVE-2025-32434
+torch>=2.10.0
+
+# ML & Preprocessing
+xgboost>=2.1.0
+scikit-learn==1.7.1
+joblib>=1.4.0
+numpy>=2.0.0,<3.0.0
+pandas>=2.2.0
+
+# Frontend Dashboard — >=1.54.0 patches CVE-2026-33682
+streamlit>=1.54.0
+requests>=2.32.3
+plotly>=5.22.0

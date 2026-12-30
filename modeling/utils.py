@@ -1,5 +1,4 @@
-with open("modeling/utils.py", "w") as f:
-    f.write('''import numpy as np
+import numpy as np
 import pandas as pd
 
 
@@ -40,4 +39,3 @@ def build_temporal_features_if_needed(df: pd.DataFrame) -> pd.DataFrame:
         new_cols["maint_roll_24"] = maint_sum.groupby(df["machine_id"]).rolling(24, min_periods=1).sum().reset_index(level=0, drop=True)
 
     return pd.concat([df, pd.DataFrame(new_cols, index=df.index)], axis=1)
-''')
