@@ -1,6 +1,4 @@
---extra-index-url https://download.pytorch.org/whl/cpu
-
-# PyTorch (CPU) — >=2.6.0 patches CVE-2025-32434
+# PyTorch – >=2.10.0 patches CVE-2026-24747
 torch>=2.10.0
 
 # ML & Preprocessing
@@ -10,7 +8,7 @@ joblib>=1.4.0
 numpy>=2.0.0,<3.0.0
 pandas>=2.2.0
 
-# Frontend Dashboard — >=1.54.0 patches CVE-2026-33682
+# Frontend Dashboard – >=1.54.0 patches CVE-2026-33682
 streamlit>=1.54.0
 requests>=2.32.3
 plotly>=5.22.0
